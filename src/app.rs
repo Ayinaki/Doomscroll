@@ -462,6 +462,14 @@ struct App {
     /// there belong to the control and must not start a pager drag.
     volume_control_rect: Rect,
 
+    /// Background GitHub Releases update check and optional installer download.
+    update_check_rx: Option<Receiver<Option<crate::updater::AvailableUpdate>>>,
+    update_download_rx: Option<Receiver<anyhow::Result<std::path::PathBuf>>>,
+    available_update: Option<crate::updater::AvailableUpdate>,
+    update_downloading: bool,
+    update_error: Option<String>,
+    update_banner_rect: Rect,
+
     /// Animated pager position in pages; `active as f32` is the resting target.
     scroll_pos: f32,
     wheel_accum: f32,
@@ -539,6 +547,12 @@ impl App {
             comments: None,
             volume_expand: 0.0,
             volume_control_rect: Rect::NOTHING,
+            update_check_rx: None,
+            update_download_rx: None,
+            available_update: None,
+            update_downloading: false,
+            update_error: None,
+            update_banner_rect: Rect::NOTHING,
             scroll_pos: 0.0,
             wheel_accum: 0.0,
             dragging: false,
@@ -552,6 +566,7 @@ impl App {
         if tiktok_signer::has_saved_session() {
             app.start_session_check(&ctx);
         }
+        app.start_update_check(&ctx);
         app
     }
 
@@ -1363,6 +1378,7 @@ impl App {
 
         let pointer_in_ui = pointer.pos.is_some_and(|p| {
             volume_rect.contains(p)
+                || self.update_banner_rect.contains(p)
                 || rects_contain(&self.interact_controls_rects, p)
                 || panel.contains(p)
         });
@@ -1561,7 +1577,8 @@ impl App {
         // A click that landed on the interaction chrome belongs to those widgets,
         // even on the frame before their rect was refreshed.
         let over_ui = |p: Pos2| {
-            rects_contain(&self.interact_controls_rects, p)
+            self.update_banner_rect.contains(p)
+                || rects_contain(&self.interact_controls_rects, p)
                 || self.comments.as_ref().is_some_and(|c| c.panel_rect.contains(p))
         };
         let clicked = click.clicked() && !click.interact_pointer_pos().is_some_and(over_ui);
@@ -2888,6 +2905,176 @@ impl App {
             ctx.request_repaint_after(REFILL_WAIT_REPAINT);
         }
     }
+    // ----- app updates -------------------------------------------------------
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.update_check_rx = Some(rx);
+        std::thread::spawn(move || {
+            let found = crate::updater::check_latest();
+            let _ = tx.send(found);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context) {
+        let Some(update) = self.available_update.clone() else {
+            return;
+        };
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_error = None;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.update_download_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::updater::download_and_launch(&update);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.update_check_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.update_check_rx = None;
+                    if found.is_some() {
+                        self.available_update = found;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = &self.update_download_rx {
+            match rx.try_recv() {
+                Ok(Ok(_)) => {
+                    self.update_download_rx = None;
+                    self.update_downloading = false;
+                    // Close so the spawned Inno Setup installer can replace the exe.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Err(err)) => {
+                    self.update_download_rx = None;
+                    self.update_downloading = false;
+                    self.update_error = Some(short_text(&err.to_string(), 96));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.update_download_rx = None;
+                    self.update_downloading = false;
+                    self.update_error = Some("Update download stopped unexpectedly.".to_owned());
+                }
+            }
+        }
+    }
+
+    fn paint_update_banner(&mut self, ui: &egui::Ui, ctx: &egui::Context, rect: Rect) {
+        self.update_banner_rect = Rect::NOTHING;
+        let Some(update) = self.available_update.clone() else {
+            return;
+        };
+        if self.reauth_needed {
+            return;
+        }
+        let painter = ui.painter();
+        let pad = vec2(12.0, 9.0);
+        let gap = 8.0;
+        let text_color = Color32::from_rgb(236, 240, 248);
+        let label = if self.update_downloading {
+            format!("Downloading v{}...", update.version)
+        } else if let Some(err) = &self.update_error {
+            format!("Update failed: {err}")
+        } else {
+            format!("Update v{} available", update.version)
+        };
+        let wrap = (rect.width() - 24.0 - pad.x * 2.0).max(150.0);
+        let msg = layout_capped(painter, &label, &FontId::proportional(13.0), text_color, wrap, 2);
+        let btn_font = FontId::proportional(12.5);
+        let btn_pad = vec2(12.0, 5.0);
+        let btn_h = 26.0;
+        let buttons_w = if self.update_downloading {
+            0.0
+        } else {
+            76.0 + gap + 58.0
+        };
+        let card_w = (msg.size().x.max(buttons_w) + pad.x * 2.0).min(rect.width() - 24.0);
+        let card_h = if self.update_downloading {
+            pad.y * 2.0 + msg.size().y
+        } else {
+            pad.y * 2.0 + msg.size().y + gap + btn_h
+        };
+        let card = Rect::from_min_size(
+            pos2(rect.center().x - card_w * 0.5, rect.top() + 52.0),
+            vec2(card_w, card_h),
+        );
+        self.update_banner_rect = card;
+
+        painter.rect_filled(
+            card,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(24, 26, 34, 238),
+        );
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(12),
+            egui::Stroke::new(1.0, Color32::from_rgb(70, 96, 128)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(card.center().x - msg.size().x * 0.5, card.top() + pad.y),
+            msg.clone(),
+            text_color,
+        );
+
+        if self.update_downloading {
+            return;
+        }
+        let row_y = card.top() + pad.y + msg.size().y + gap;
+        let total_w = 76.0 + gap + 58.0;
+        let left_x = card.center().x - total_w * 0.5;
+        let (_, install_clicked) = paint_button(
+            ui,
+            egui::Id::unique("update-install"),
+            pos2(left_x, row_y),
+            Align2::LEFT_TOP,
+            76.0,
+            btn_h,
+            btn_pad,
+            "Update",
+            btn_font.clone(),
+            Color32::WHITE,
+            ACCENT,
+            ACCENT_HOVER,
+        );
+        let (_, later_clicked) = paint_button(
+            ui,
+            egui::Id::unique("update-later"),
+            pos2(left_x + 76.0 + gap, row_y),
+            Align2::LEFT_TOP,
+            58.0,
+            btn_h,
+            btn_pad,
+            "Later",
+            btn_font,
+            Color32::from_rgb(220, 224, 232),
+            SECONDARY_BG,
+            Color32::from_rgb(46, 48, 58),
+        );
+        if install_clicked {
+            self.start_update_download(ctx);
+        } else if later_clicked {
+            self.available_update = None;
+            self.update_error = None;
+            self.update_banner_rect = Rect::NOTHING;
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -2896,6 +3083,7 @@ impl eframe::App for App {
         let rect = ui.max_rect();
         let now = ctx.input(|i| i.time);
         self.enforce_aspect(&ctx, rect.size());
+        self.poll_update(&ctx);
 
         match self.screen {
             Screen::Checking => {
@@ -2934,6 +3122,7 @@ impl eframe::App for App {
                 self.ui_feed(ui, &ctx, rect, now);
             }
         }
+        self.paint_update_banner(ui, &ctx, rect);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
