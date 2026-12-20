@@ -145,13 +145,28 @@ const SECONDARY_BG: Color32 = Color32::from_rgb(30, 30, 36);
 const SECONDARY_HOVER: Color32 = Color32::from_rgb(46, 46, 54);
 
 /// Starts the desktop app.
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let decoded = crate::qr::decode_qr_png(APP_ICON_PNG).ok()?;
+    Some(egui::IconData {
+        rgba: decoded.rgba,
+        width: decoded.width,
+        height: decoded.height,
+    })
+}
+
 pub fn run() -> anyhow::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Doomscroll")
+        .with_inner_size(vec2(450.0, 800.0))
+        .with_min_inner_size(vec2(MIN_INNER_W, MIN_INNER_H))
+        .with_resizable(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Doomscroll")
-            .with_inner_size(vec2(450.0, 800.0))
-            .with_min_inner_size(vec2(MIN_INNER_W, MIN_INNER_H))
-            .with_resizable(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -4140,14 +4155,21 @@ fn rects_contain(rects: &[Rect], p: Pos2) -> bool {
 mod tests {
     use super::{
         account_label, action_result, advance_cursor, compact, cover_crop, fitted_aspect_size,
-        interact_rail_cells, merge_new, rects_contain, rollback_like, rollback_save, short_text,
-        tnktok_share_url, volume_layout, wheel_delta_pages, RefillState, ASPECT_TOLERANCE,
-        MAX_FEED_ITEMS, MIN_INNER_H, MIN_INNER_W, SPEAKER_H, SPEAKER_W, VOLUME_GAP,
-        VOLUME_PAD_L, VOLUME_SLIDER_W, WHEEL_POINTS_PER_PAGE,
+        interact_rail_cells, load_app_icon, merge_new, rects_contain, rollback_like, rollback_save,
+        short_text, tnktok_share_url, volume_layout, wheel_delta_pages, RefillState,
+        ASPECT_TOLERANCE, MAX_FEED_ITEMS, MIN_INNER_H, MIN_INNER_W, SPEAKER_H, SPEAKER_W,
+        VOLUME_GAP, VOLUME_PAD_L, VOLUME_SLIDER_W, WHEEL_POINTS_PER_PAGE,
     };
     use crate::model::FeedItem;
     use eframe::egui::{pos2, vec2, MouseWheelUnit, Rect};
     use tiktok_signer::AccountInfo;
+
+    #[test]
+    fn load_app_icon_decodes_embedded_png() {
+        let icon = load_app_icon().expect("embedded icon.png should decode");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 
     #[test]
     fn tnktok_share_url_replaces_domain_and_handles_missing_author() {

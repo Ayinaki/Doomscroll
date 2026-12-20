@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect x="24" y="24" width="464" height="464" rx="104" ry="104" fill="#121216"/>
+  <rect x="28" y="28" width="456" height="456" rx="100" ry="100" fill="none" stroke="#282832" stroke-width="8"/>
+  <!-- subtle cyan offset echo -->
+  <path d="M188 140 L344 232 L188 324 Z" fill="#25f4ee" opacity="0.92" transform="translate(-12,-10)"/>
+  <!-- pink/red accent play mark -->
+  <path d="M188 140 L344 232 L188 324 Z" fill="#fe2c55" transform="translate(10,8)"/>
+  <!-- crisp white foreground play mark -->
+  <path d="M188 140 L344 232 L188 324 Z" fill="#f7f7fa"/>
+  <!-- downward scroll chevron -->
+  <path d="M206 376 L256 416 L306 376" fill="none" stroke="#f7f7fa" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+</svg>
