@@ -22,6 +22,25 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Download bundled ffmpeg
+        shell: pwsh
+        run: |
+          $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          $zip = "target\ffmpeg-essentials.zip"
+          $extract = "target\ffmpeg-extract"
+          $out = "target\ffmpeg"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+          curl.exe -fsSL -o $zip $url
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $ffmpeg = Get-ChildItem -Path $extract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $license = Get-ChildItem -Path $extract -Recurse -Filter "LICENSE" | Select-Object -First 1
+          if (-not $ffmpeg) { throw "ffmpeg.exe not found in archive" }
+          if (-not $license) { throw "LICENSE not found in archive" }
+          Copy-Item $ffmpeg.FullName "$out\ffmpeg.exe" -Force
+          Copy-Item $license.FullName "$out\LICENSE" -Force
+          Remove-Item -Recurse -Force $extract, $zip
+
       - name: Resolve version
         id: version
         shell: pwsh

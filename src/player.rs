@@ -580,8 +580,20 @@ fn start_pipeline(
 // ffmpeg children
 // ---------------------------------------------------------------------------
 
+fn ffmpeg_path() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+            if bundled.is_file() {
+                return bundled;
+            }
+        }
+    }
+    std::path::PathBuf::from(FFMPEG_BIN)
+}
+
 fn ffmpeg_command() -> Command {
-    let mut cmd = Command::new(FFMPEG_BIN);
+    let mut cmd = Command::new(ffmpeg_path());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

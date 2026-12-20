@@ -17,14 +17,13 @@
 
 ---
 
-Doomscroll renders TikTok's For You feed as a 9:16 vertical video pager with `egui` (`eframe` 0.38, `wgpu`), decodes video and audio through `ffmpeg` child processes, and plays sound through `cpal`. Release builds weigh in at around 9.6 MB as an Inno Setup installer and open straight into the window without a command prompt behind it.
+Doomscroll renders TikTok's For You feed as a 9:16 vertical video pager with `egui` (`eframe` 0.38, `wgpu`), decodes video and audio through `ffmpeg` child processes, and plays sound through `cpal`. The Inno Setup installer bundles `ffmpeg.exe` and opens straight into the window without a command prompt behind it.
 
 ## Install
 
-1. Install [`ffmpeg`](https://ffmpeg.org/download.html) and make sure `ffmpeg` is on your `PATH`.
-2. Download `Doomscroll-Setup-*.exe` from the [latest release](https://github.com/Ayinaki/Doomscroll/releases/latest) and run it.
+Download `Doomscroll-Setup-*.exe` from the [latest release](https://github.com/Ayinaki/Doomscroll/releases/latest) and run it.
 
-The installer is per-user by default (no admin prompt), adds a Start Menu shortcut, and includes an optional Desktop shortcut and uninstaller. An audio output device is optional; without one, video plays silently on a timer clock.
+The installer bundles `ffmpeg.exe` (and its license as `FFMPEG-LICENSE.txt`), so there is nothing else to install. It installs per-user by default (no admin prompt), adds a Start Menu shortcut, and includes an optional Desktop shortcut and uninstaller. An audio output device is optional; without one, video plays silently on a timer clock.
 
 ## What it does
 
@@ -106,7 +105,7 @@ Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/
 - **QR polling throttle.** `check_qrconnect` can return `error_code` 7 per IP. When that happens, the app holds the code on screen and retries every 10 seconds until it expires.
 - **Credentials on media requests.** `ffmpeg` sends `Referer: https://www.tiktok.com/` and `tt_chain_token` because the CDN returns 403 without them. Query strings are stripped from stderr before showing errors.
 - **Scope.** Top-level comments only (no replies, comment likes, or deletion). No following, uploading, or search. Photo posts are skipped. H.264 is preferred, falling back to `video.playAddr`. Video URLs expire and are not refreshed for items already in memory.
-- **`ffmpeg` is external.** It is not bundled inside the installer.
+- **Bundled `ffmpeg` only in the installer.** The release installer includes `ffmpeg.exe` next to `doomscroll.exe`; building from source falls back to `ffmpeg` on `PATH`.
 
 ## Layout
 
