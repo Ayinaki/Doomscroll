@@ -1,0 +1,5 @@
+/target
+/crates/signer/target
+*.exe
+*.pdb
+.DS_Store

@@ -1,0 +1,17 @@
+[package]
+name = "tiktok-signer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+md-5 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa"] }
+png = "0.17"
+rand = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+wreq = { version = "0.15.3", features = ["gzip", "brotli", "deflate", "zstd", "json"] }
+wreq-util = "0.1.0"
