@@ -407,6 +407,10 @@ pub struct QrCode {
 pub enum QrStatus {
     Waiting,
     Scanned,
+    /// The scan and confirm succeeded, but TikTok wants a second-factor code (error_code 2135)
+    /// before the session is handed out. Call `send_two_factor_code`, show the prompt, then
+    /// `verify_two_factor_code` and poll again.
+    TwoFactorRequired,
     Confirmed(AccountInfo),
     Expired,
     Error(String),
@@ -490,9 +494,7 @@ fn classify_poll_json(json: &Value, status: u16) -> PollOutcome {
             7 => format!(
                 "throttled: TikTok rate-limited QR polling ({description}, error_code 7); wait about 60 seconds and poll again with the same QR"
             ),
-            2135 => format!(
-                "two-factor authentication required ({description}, error_code 2135); finish verification in the TikTok app or scan again"
-            ),
+            2135 => return PollOutcome::TwoFactor,
             _ => format!("QR poll error {code}: {description} (HTTP {status})"),
         });
     }
@@ -507,8 +509,227 @@ fn classify_poll_json(json: &Value, status: u16) -> PollOutcome {
 
 enum PollOutcome {
     Status(QrStatus),
+    TwoFactor,
     Confirmed,
     Error(String),
+}
+
+/// Verification ticket and factor details from the `x-tt-verify-idv-decision-conf` response
+/// header (a JSON object) sent alongside error_code 2135. The web IDV SDK reads the same header:
+/// `passport_ticket`, the `extra` factor list (`pseudo_id`, `type`, `is_default`), and the API
+/// origin from the `url` query's `api_domain` (falling back to the page origin).
+#[derive(Debug, Clone, PartialEq)]
+struct TwoFactorConf {
+    ticket: String,
+    pseudo_id: String,
+    challenge_type: i64,
+    api_origin: String,
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+                match hex {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Pulls a query parameter out of a URL or URL-encoded query string.
+fn query_value(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or(url);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                let decoded = percent_decode(v);
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_two_factor_conf(header: &str) -> Option<TwoFactorConf> {
+    let json: Value = serde_json::from_str(header).ok()?;
+    let ticket = json
+        .get("passport_ticket")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let factors = json.get("extra").and_then(Value::as_array);
+    let factor = factors.and_then(|list| {
+        // OK: the decision header often lists every factor with is_default=false, in which case
+        // the email code factor (type 2) is the one this UI can satisfy.
+        list.iter()
+            .find(|f| f.get("is_default").and_then(Value::as_bool) == Some(true))
+            .or_else(|| list.iter().find(|f| f.get("type").and_then(Value::as_i64) == Some(2)))
+            .or_else(|| list.first())
+    });
+    let pseudo_id = factor
+        .and_then(|f| f.get("pseudo_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("PID00000000000000000")
+        .to_string();
+    let challenge_type = factor
+        .and_then(|f| f.get("type"))
+        .and_then(|t| t.as_i64().or_else(|| t.as_str().and_then(|s| s.trim().parse().ok())))
+        .unwrap_or(2);
+    // The header's `url` is an in-app webview link (aweme://webview?...&url=<encoded>) whose
+    // encoded target carries api_domain=<host>. Unwrap one level to reach it.
+    let api_domain = json
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|u| {
+            query_value(u, "api_domain").or_else(|| query_value(u, "url").and_then(|inner| query_value(&inner, "api_domain")))
+        })
+        .or_else(|| json.get("api_domain").and_then(Value::as_str).map(str::to_string))
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let api_origin = match api_domain {
+        Some(domain) if domain.starts_with("http://") || domain.starts_with("https://") => domain,
+        Some(domain) => format!("https://{domain}"),
+        None => "https://www.tiktok.com".to_string(),
+    };
+    Some(TwoFactorConf {
+        ticket,
+        pseudo_id,
+        challenge_type,
+        api_origin,
+    })
+}
+
+/// Verification code bytes XOR 0x05, lower-case hex, as the in-app IDV page encodes `code`
+/// before sending it with mix_mode=1.
+fn encode_two_factor_code(code: &str) -> String {
+    let mut out = String::new();
+    for b in code.bytes() {
+        out.push_str(&format!("{:x}", b ^ 0x05));
+    }
+    out
+}
+
+fn authenticate_url(origin: &str, query: &str) -> String {
+    format!("{origin}/passport/aaas/authenticate/?{query}")
+}
+
+fn two_factor_url(conf: &TwoFactorConf, query: &str) -> String {
+    authenticate_url(&conf.api_origin, query)
+}
+
+/// Query string and JSON body for `/passport/aaas/authenticate/`. The in-app IDV page sends the
+/// same field set in both the query and the body; TikTok answers error_code 4 ("Incorrect
+/// parameters") when these fields are only in the body. `code = None` asks TikTok to send the
+/// code (action=3); `code = Some(..)` submits the typed code (action=4, XOR-encoded).
+fn two_factor_request(conf: &TwoFactorConf, code: Option<&str>) -> (String, String) {
+    let action = if code.is_some() { 4 } else { 3 };
+    let mix_mode = if code.is_some() { 1 } else { 0 };
+    let encoded_code = code.map(encode_two_factor_code);
+    // The in-app IDV page goes through the native bridge with `needCommonParams: true`, which
+    // adds `aid` (among other device params) to the query. Without `aid` TikTok answers
+    // error_code 4 ("Incorrect parameters") even when the body is correct; with it, a bad or
+    // expired ticket gets ticket-level errors (1066/2136) instead.
+    let mut pairs = vec![
+        ("aid".to_string(), LOGIN_AID.to_string()),
+        ("passport_ticket".to_string(), conf.ticket.clone()),
+        ("pseudo_id".to_string(), conf.pseudo_id.clone()),
+        ("challenge_type".to_string(), conf.challenge_type.to_string()),
+        ("action".to_string(), action.to_string()),
+    ];
+    if let Some(code) = &encoded_code {
+        pairs.push(("code".to_string(), code.clone()));
+    }
+    pairs.push(("skip_handler".to_string(), "error_handler".to_string()));
+    pairs.push(("mix_mode".to_string(), mix_mode.to_string()));
+    pairs.push(("fixed_mix_mode".to_string(), mix_mode.to_string()));
+    let query = crate::signer::encode_query(&pairs);
+
+    let mut body = json!({
+        "passport_ticket": conf.ticket,
+        "pseudo_id": conf.pseudo_id,
+        "challenge_type": conf.challenge_type,
+        "action": action,
+        "skip_handler": "error_handler",
+        "mix_mode": mix_mode,
+        "fixed_mix_mode": mix_mode,
+    });
+    if let Some(code) = encoded_code {
+        body["code"] = Value::String(code);
+    }
+    (query, body.to_string())
+}
+
+/// Debug builds save the 2135 decision header (ticket redacted) so a failed live 2FA can be
+/// diagnosed without a console.
+fn dump_two_factor_conf_debug(header: &str) {
+    #[cfg(debug_assertions)]
+    {
+        let line = match serde_json::from_str::<Value>(header) {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("passport_ticket".into(), Value::String("<redacted>".into()));
+                }
+                v.to_string()
+            }
+            Err(_) => "<unparseable x-tt-verify-idv-decision-conf header>".to_string(),
+        };
+        let _ = std::fs::write(std::env::temp_dir().join("doomscroll-2fa-conf.log"), line);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = header;
+}
+
+/// Debug builds leave the 2FA authenticate request/response trace in the temp folder so a
+/// failed live login can be diagnosed without a console.
+fn dump_two_factor_debug(lines: &[String]) {
+    #[cfg(debug_assertions)]
+    {
+        let path = std::env::temp_dir().join("doomscroll-2fa-debug.log");
+        let _ = std::fs::write(path, lines.join("\n"));
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = lines;
+}
+
+fn classify_authenticate_json(json: &Value) -> std::result::Result<(), String> {
+    if json.get("message").and_then(Value::as_str) == Some("success") {
+        return Ok(());
+    }
+    let data = &json["data"];
+    let description = data
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TikTok rejected the verification code");
+    let code = data.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+    Err(format!("{description} (error_code {code})"))
 }
 
 pub struct QrLogin {
@@ -521,6 +742,8 @@ pub struct QrLogin {
     expires_at: u64,
     /// Index into POLL_HOSTS of the host that answered last.
     host_idx: usize,
+    /// Verification ticket and factor details from error_code 2135, needed by the 2FA calls.
+    two_factor: Option<TwoFactorConf>,
 }
 
 impl fmt::Debug for QrLogin {
@@ -609,6 +832,7 @@ impl QrLogin {
             cookies,
             expires_at: now + expires_in_secs,
             host_idx: 0,
+            two_factor: None,
         })
     }
 
@@ -642,7 +866,9 @@ impl QrLogin {
         if cancel.load(Ordering::SeqCst) {
             return QrStatus::Error("login cancelled".into());
         }
-        if now_secs() as u64 >= self.expires_at {
+        // Once 2FA is pending the 60-second QR clock no longer applies; let TikTok decide
+        // whether the scan is still valid after the code is entered.
+        if self.two_factor.is_none() && now_secs() as u64 >= self.expires_at {
             return QrStatus::Expired;
         }
         let client = match make_client() {
@@ -654,7 +880,7 @@ impl QrLogin {
         let csrf = self.cookies.get("tt_csrf_token").cloned().unwrap_or_default();
 
         let mut last_error = String::from("no poll host tried");
-        let mut answered: Option<(u16, Value)> = None;
+        let mut answered: Option<(u16, Value, Option<String>)> = None;
         for idx in self.host_idx..POLL_HOSTS.len() {
             let url = format!("https://{}/passport/web/check_qrconnect/?{query}", POLL_HOSTS[idx]);
             let headers = vec![
@@ -673,12 +899,17 @@ impl QrLogin {
                 }
             };
             let status = resp.status().as_u16();
+            let verify_header = resp
+                .headers()
+                .get("x-tt-verify-idv-decision-conf")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             absorb_set_cookies(resp.headers(), &mut self.cookies);
             let body = resp.text().await.unwrap_or_default();
             match serde_json::from_str::<Value>(&body) {
                 Ok(json) => {
                     self.host_idx = idx;
-                    answered = Some((status, json));
+                    answered = Some((status, json, verify_header));
                     break;
                 }
                 Err(_) => {
@@ -690,15 +921,133 @@ impl QrLogin {
                 }
             }
         }
-        let Some((status, json)) = answered else {
+        let Some((status, json, verify_header)) = answered else {
             return QrStatus::Error(format!("QR poll failed: {last_error}"));
         };
 
         match classify_poll_json(&json, status) {
             PollOutcome::Status(status) => status,
             PollOutcome::Error(msg) => QrStatus::Error(msg),
+            PollOutcome::TwoFactor => {
+                if let Some(header) = verify_header.as_deref() {
+                    dump_two_factor_conf_debug(header);
+                }
+                match verify_header.as_deref().and_then(parse_two_factor_conf) {
+                    Some(conf) => {
+                        self.two_factor = Some(conf);
+                        QrStatus::TwoFactorRequired
+                    }
+                    None => QrStatus::Error(
+                        "two-factor authentication required (error_code 2135) but TikTok sent no verification ticket; finish verification in the TikTok app or scan again".into(),
+                    ),
+                }
+            }
             PollOutcome::Confirmed => self.confirm(&client, cancel).await,
         }
+    }
+
+    /// Blocking. Asks TikTok to send the 2FA verification code for the pending ticket.
+    /// Call after `poll` returned `QrStatus::TwoFactorRequired`.
+    pub fn send_two_factor_code(&mut self) -> Result<()> {
+        self.authenticate_two_factor(None)
+    }
+
+    /// Blocking. Submits the code from the email or phone. On `Ok` poll again; the next polls
+    /// finish the login once TikTok accepts the verification.
+    pub fn verify_two_factor_code(&mut self, code: &str) -> Result<()> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(anyhow!("verification code is empty"));
+        }
+        self.authenticate_two_factor(Some(code))
+    }
+
+    fn authenticate_two_factor(&mut self, code: Option<&str>) -> Result<()> {
+        let conf = self
+            .two_factor
+            .clone()
+            .context("no two-factor verification ticket; scan the QR code again")?;
+        let (query, body) = two_factor_request(&conf, code);
+        let url = two_factor_url(&conf, &query);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(self.authenticate_two_factor_async(url, query, body))
+    }
+
+    async fn authenticate_two_factor_async(&mut self, start_url: String, query: String, body: String) -> Result<()> {
+        let client = make_client()?;
+        // wreq does not follow redirects by default, and TikTok may answer the POST with a 307
+        // to the region's login host. Follow 307/308 ourselves so the POST body, cookies, and
+        // CSRF header are kept on the next hop (the HTTP client would drop Cookie across hosts).
+        let mut url = start_url;
+        let mut log: Vec<String> = Vec::new();
+        for _ in 0..=4 {
+            // The in-app IDV adapter reads `x-tt-passport-csrf-token` from the passport CSRF
+            // cookie, falling back to an empty string, not from `tt_csrf_token`.
+            let csrf = self
+                .cookies
+                .get("passport_csrf_token")
+                .or_else(|| self.cookies.get("passport_csrf_token_default"))
+                .cloned()
+                .unwrap_or_default();
+            log.push(format!(
+                "REQ url={url} cookie_names=[{}] csrf_len={} body_len={}",
+                cookie_names(&self.cookies).join(","),
+                csrf.len(),
+                body.len()
+            ));
+            let headers = vec![
+                ("User-Agent".to_string(), UA.to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Referer".to_string(), LOGIN_PAGE_URL.to_string()),
+                ("Accept".to_string(), "application/json, text/javascript".to_string()),
+                ("x-tt-passport-csrf-token".to_string(), csrf),
+                ("Cookie".to_string(), cookie_header(&self.cookies)),
+            ];
+            let resp = crate::apply_headers(client.post(url.as_str()), &headers)
+                .body(body.clone())
+                .send()
+                .await
+                .with_context(|| format!("POST {url}"))?;
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let set_names = absorb_set_cookies(resp.headers(), &mut self.cookies);
+            let resp_url = resp.url().clone();
+            let header_names = resp
+                .headers()
+                .keys()
+                .map(|k| k.as_str().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let text = resp.text().await.unwrap_or_default();
+            log.push(format!(
+                "RESP status={status} location={location:?} set_cookie_names=[{}] headers=[{header_names}] body={:?}",
+                set_names.join(","),
+                text.chars().take(240).collect::<String>()
+            ));
+            if matches!(status, 307 | 308) {
+                let Some(location) = location else {
+                    dump_two_factor_debug(&log);
+                    return Err(anyhow!("authenticate redirected (HTTP {status}) without a Location header"));
+                };
+                let next = resp_url.join(&location).with_context(|| format!("resolving redirect Location {location:?}"))?;
+                // The Location carries TikTok's region-routing envelope (rrb/rre/rrt/rrv) in the
+                // query. Call the target host directly with the same auth query instead;
+                // the regional host validates those query params (missing fields yield error_code 4).
+                url = authenticate_url(&next.origin().ascii_serialization(), &query);
+                continue;
+            }
+            dump_two_factor_debug(&log);
+            let json: Value = serde_json::from_str(&text).with_context(|| {
+                format!("authenticate returned non-JSON (HTTP {status}): {}", text.chars().take(160).collect::<String>())
+            })?;
+            return classify_authenticate_json(&json).map_err(|err| anyhow!("{err}"));
+        }
+        dump_two_factor_debug(&log);
+        Err(anyhow!("authenticate redirected too many times"))
     }
 
     async fn confirm(&mut self, client: &Client, cancel: &AtomicBool) -> QrStatus {
@@ -915,6 +1264,7 @@ mod tests {
             PollOutcome::Status(QrStatus::Expired) => "expired".to_string(),
             PollOutcome::Status(other) => format!("{other:?}"),
             PollOutcome::Confirmed => "confirmed".to_string(),
+            PollOutcome::TwoFactor => "two-factor".to_string(),
             PollOutcome::Error(msg) => format!("error: {msg}"),
         };
         assert_eq!(status_of(json!({"data": {"status": "new"}, "message": "success"})), "waiting");
@@ -931,6 +1281,16 @@ mod tests {
         assert!(throttled.starts_with("error: throttled:"), "{throttled}");
         assert!(throttled.contains("error_code 7"));
 
+        // Code 2135 is not a dead end: the worker moves to the 2FA code prompt.
+        let two_factor = classify_poll_json(
+            &json!({
+                "data": {"description": "two-factor authentication required", "error_code": 2135},
+                "message": "error"
+            }),
+            200,
+        );
+        assert!(matches!(two_factor, PollOutcome::TwoFactor));
+
         // Account check classification: error 13 is expired, anything else is not.
         let expired = classify_api_error(
             &json!({"data": {"description": "session expired, please sign in again", "error_code": 13, "name": "session_expired"}, "message": "error"}),
@@ -939,6 +1299,84 @@ mod tests {
         assert!(matches!(expired, AccountError::Expired(_)));
         let other = classify_api_error(&json!({"data": {"description": "busy", "error_code": 99}, "message": "error"}), 200);
         assert!(matches!(other, AccountError::Other(_)));
+    }
+
+    #[test]
+    fn parses_two_factor_conf_from_verify_header() {
+        // Shape observed live: in-app webview link with an encoded inner target.
+        let header = r#"{"code":0,"extra":[{"info":"s***1@icloud.com","is_default":false,"pseudo_id":"PIDEMAIL","type":2},{"info":"","is_default":false,"pseudo_id":"PIDPASS","type":3}],"passport_ticket":"ticket+value/1","url":"aweme://webview?hide_nav_bar=1&url=https%3A%2F%2Finapp.tiktokv.com%2Fucenter_web%2Fidv_core%2Fverification%3Fapi_domain%3Dlogin-eu.www.tiktok.com%26passport_ticket%3DT%26aid%3D1459","version":"v2.0.0"}"#;
+        let conf = parse_two_factor_conf(header).expect("conf");
+        assert_eq!(conf.ticket, "ticket+value/1");
+        assert_eq!(conf.pseudo_id, "PIDEMAIL");
+        assert_eq!(conf.challenge_type, 2);
+        assert_eq!(conf.api_origin, "https://login-eu.www.tiktok.com");
+
+        let scheme = parse_two_factor_conf(
+            r#"{"passport_ticket":"t","extra":[{"type":3,"pseudo_id":"P3"}],"url":"https://www.tiktok.com/login?api_domain=https%3A%2F%2Flogin-eu.www.tiktok.com"}"#,
+        )
+        .expect("scheme conf");
+        assert_eq!(scheme.pseudo_id, "P3");
+        assert_eq!(scheme.challenge_type, 3);
+        assert_eq!(scheme.api_origin, "https://login-eu.www.tiktok.com");
+
+        let defaults = parse_two_factor_conf(r#"{"passport_ticket":"t"}"#).expect("defaults");
+        assert_eq!(defaults.pseudo_id, "PID00000000000000000");
+        assert_eq!(defaults.challenge_type, 2);
+        assert_eq!(defaults.api_origin, "https://www.tiktok.com");
+
+        assert_eq!(parse_two_factor_conf(r#"{"passport_ticket":"  "}"#), None);
+        assert_eq!(parse_two_factor_conf("not json"), None);
+        assert_eq!(parse_two_factor_conf(""), None);
+    }
+
+    #[test]
+    fn builds_two_factor_authenticate_requests() {
+        let conf = parse_two_factor_conf(
+            r#"{"passport_ticket":"ticket/1","extra":[{"type":2,"pseudo_id":"PID42","is_default":true}]}"#,
+        )
+        .expect("conf");
+        let (query, body) = two_factor_request(&conf, None);
+        assert_eq!(
+            two_factor_url(&conf, &query),
+            "https://www.tiktok.com/passport/aaas/authenticate/?aid=1459&passport_ticket=ticket%2F1&pseudo_id=PID42&challenge_type=2&action=3&skip_handler=error_handler&mix_mode=0&fixed_mix_mode=0"
+        );
+        // A regional redirect keeps the path once and drops TikTok's routing query.
+        let location = "https://login-eu.www.tiktok.com/passport/aaas/authenticate/?rrb=1";
+        let next = wreq::Url::parse(location).expect("location");
+        assert_eq!(
+            authenticate_url(&next.origin().ascii_serialization(), "aid=1459"),
+            "https://login-eu.www.tiktok.com/passport/aaas/authenticate/?aid=1459"
+        );
+        let send: Value = serde_json::from_str(&body).expect("send json");
+        assert_eq!(
+            send,
+            json!({
+                "passport_ticket": "ticket/1",
+                "pseudo_id": "PID42",
+                "challenge_type": 2,
+                "action": 3,
+                "skip_handler": "error_handler",
+                "mix_mode": 0,
+                "fixed_mix_mode": 0,
+            })
+        );
+
+        let (query, body) = two_factor_request(&conf, Some("012345"));
+        assert_eq!(encode_two_factor_code("012345"), "353437363130");
+        assert!(query.contains("&action=4&"), "{query}");
+        assert!(query.contains("&code=353437363130&"), "{query}");
+        assert!(query.contains("&mix_mode=1&fixed_mix_mode=1"), "{query}");
+        let verify: Value = serde_json::from_str(&body).expect("verify json");
+        assert_eq!(verify["action"], 4);
+        assert_eq!(verify["code"], "353437363130");
+        assert_eq!(verify["mix_mode"], 1);
+        assert_eq!(verify["fixed_mix_mode"], 1);
+        assert_eq!(verify["skip_handler"], "error_handler");
+
+        assert!(classify_authenticate_json(&json!({"message": "success"})).is_ok());
+        let wrong = classify_authenticate_json(&json!({"message": "error", "data": {"description": "wrong code", "error_code": 1234}}));
+        let wrong = wrong.expect_err("non-success is an error");
+        assert!(wrong.contains("wrong code"), "{wrong}");
     }
 
     #[test]
