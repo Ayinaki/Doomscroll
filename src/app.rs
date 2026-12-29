@@ -208,6 +208,8 @@ enum QrStage {
     Starting,
     Waiting,
     Scanned,
+    /// TikTok asked for a second-factor code (error_code 2135) after the scan.
+    TwoFactor,
     Finishing,
     Expired,
     Error(String),
@@ -218,6 +220,12 @@ struct QrUi {
     stage: QrStage,
     expires_in_secs: u64,
     started_at: Option<Instant>,
+    /// Verification code typed on the `TwoFactor` stage.
+    code: String,
+    /// Inline error under the code field after a rejected code.
+    code_error: Option<String>,
+    /// A code was sent to the worker and its verification is in flight.
+    verifying_code: bool,
 }
 
 impl QrUi {
@@ -226,6 +234,9 @@ impl QrUi {
             stage: QrStage::Starting,
             expires_in_secs: 0,
             started_at: None,
+            code: String::new(),
+            code_error: None,
+            verifying_code: false,
         }
     }
 
@@ -244,6 +255,12 @@ impl QrUi {
 enum QrEvent {
     Started { png: Vec<u8>, expires_in_secs: u64 },
     StartFailed(String),
+    /// TikTok sent the 2FA code; the code field is ready.
+    TwoFactorPrompt,
+    /// The typed 2FA code was rejected; the worker is waiting for another try.
+    TwoFactorError(String),
+    /// The code was accepted; the worker is polling for the session again.
+    TwoFactorVerifying,
     Status(QrStatus),
 }
 
@@ -414,6 +431,8 @@ struct App {
     qr_gen: u64,
     /// Cancel flag of the current QR worker; set on cancel, regenerate, or leaving the screen.
     qr_cancel: Option<Arc<AtomicBool>>,
+    /// Sends a typed 2FA code to the current QR worker while it waits on the `TwoFactor` stage.
+    qr_code_tx: Option<mpsc::Sender<String>>,
 
     status: Status,
     failure: Failure,
@@ -520,6 +539,7 @@ impl App {
             resolve_rx: None,
             qr_gen: 0,
             qr_cancel: None,
+            qr_code_tx: None,
             status: Status::Loading,
             failure: Failure::default(),
             feed_rx: None,
@@ -703,6 +723,7 @@ impl App {
         self.qr = None;
         self.qr_rx = None;
         self.qr_texture = None;
+        self.qr_code_tx = None;
     }
 
     /// Stops the previous QR worker (if any) and starts a fresh one under a new
@@ -716,15 +737,18 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.qr_cancel = Some(cancel.clone());
         let (tx, rx) = mpsc::channel();
+        let (code_tx, code_rx) = mpsc::channel();
         self.qr = Some(QrUi::new());
         self.qr_rx = Some((generation, rx));
+        self.qr_code_tx = Some(code_tx);
         self.qr_texture = None;
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("qr-login".to_owned())
-            .spawn(move || qr_worker(tx, cancel, generation, ctx));
+            .spawn(move || qr_worker(tx, code_rx, cancel, generation, ctx));
         if let Err(err) = spawned {
             self.qr_rx = None;
+            self.qr_code_tx = None;
             if let Some(qr) = self.qr.as_mut() {
                 qr.stage = QrStage::Error(format!("Could not start the login thread: {err}"));
             }
@@ -815,7 +839,7 @@ impl App {
             // The worker stopped without a verdict the UI could show (crash, or
             // the lifetime cap hit between polls): offer a manual retry.
             if let Some(qr) = self.qr.as_mut() {
-                if matches!(qr.stage, QrStage::Starting | QrStage::Waiting | QrStage::Scanned) {
+                if matches!(qr.stage, QrStage::Starting | QrStage::Waiting | QrStage::Scanned | QrStage::TwoFactor) {
                     qr.stage = QrStage::Error("The login helper stopped before finishing.".to_owned());
                 }
             }
@@ -859,7 +883,44 @@ impl App {
             }
             QrEvent::Status(QrStatus::Scanned) => {
                 if let Some(qr) = self.qr.as_mut() {
-                    qr.stage = QrStage::Scanned;
+                    if !matches!(qr.stage, QrStage::Finishing) {
+                        qr.stage = QrStage::Scanned;
+                    }
+                }
+                false
+            }
+            QrEvent::Status(QrStatus::TwoFactorRequired) => {
+                if let Some(qr) = self.qr.as_mut() {
+                    qr.stage = QrStage::TwoFactor;
+                    qr.code_error = None;
+                    qr.verifying_code = false;
+                }
+                focus_two_factor_code(ctx);
+                false
+            }
+            QrEvent::TwoFactorPrompt => {
+                if let Some(qr) = self.qr.as_mut() {
+                    qr.stage = QrStage::TwoFactor;
+                    qr.code_error = None;
+                    qr.verifying_code = false;
+                }
+                focus_two_factor_code(ctx);
+                false
+            }
+            QrEvent::TwoFactorError(message) => {
+                if let Some(qr) = self.qr.as_mut() {
+                    qr.stage = QrStage::TwoFactor;
+                    qr.code_error = Some(clean_error_text(&message));
+                    qr.verifying_code = false;
+                }
+                focus_two_factor_code(ctx);
+                false
+            }
+            QrEvent::TwoFactorVerifying => {
+                if let Some(qr) = self.qr.as_mut() {
+                    qr.stage = QrStage::Finishing;
+                    qr.code_error = None;
+                    qr.verifying_code = false;
                 }
                 false
             }
@@ -898,6 +959,7 @@ impl App {
             flag.store(true, Ordering::SeqCst);
         }
         self.qr_rx = None;
+        self.qr_code_tx = None;
         if let Some(qr) = self.qr.as_mut() {
             qr.stage = QrStage::Finishing;
         }
@@ -3101,18 +3163,30 @@ impl eframe::App for App {
             Screen::Qr => {
                 self.poll_qr(&ctx);
                 if self.screen == Screen::Qr {
-                    let action = paint_qr(ui, rect, self.qr.as_ref(), self.qr_texture.as_ref());
+                    let action = paint_qr(ui, rect, self.qr.as_mut(), self.qr_texture.as_ref());
                     match action {
                         QrAction::None => {}
                         // "Try again" after an error, or "Show a new code" after expiry:
                         // both start a fresh worker with a fresh QR.
                         QrAction::Retry | QrAction::NewCode => self.spawn_qr_worker(&ctx),
                         QrAction::Cancel => self.cancel_qr(),
+                        QrAction::SubmitCode => {
+                            let code = self.qr.as_ref().map(|qr| qr.code.trim().to_owned()).unwrap_or_default();
+                            if !code.is_empty() && !self.qr.as_ref().is_some_and(|qr| qr.verifying_code) {
+                                if let Some(tx) = self.qr_code_tx.as_ref() {
+                                    let _ = tx.send(code);
+                                }
+                                if let Some(qr) = self.qr.as_mut() {
+                                    qr.verifying_code = true;
+                                    qr.code_error = None;
+                                }
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                     let stage = self.qr.as_ref().map(|qr| &qr.stage);
                     let wait = match stage {
-                        Some(QrStage::Waiting) => Duration::from_millis(500),
-                        Some(QrStage::Scanned) => Duration::from_millis(500),
+                        Some(QrStage::Waiting | QrStage::Scanned | QrStage::TwoFactor) => Duration::from_millis(500),
                         _ => REPAINT_FRAME,
                     };
                     ctx.request_repaint_after(wait);
@@ -3295,29 +3369,41 @@ enum QrAction {
     None,
     Retry,
     NewCode,
+    SubmitCode,
     Cancel,
+}
+
+/// Puts keyboard focus on the 2FA code field so the user can type right away.
+fn focus_two_factor_code(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("qr-2fa-code")));
 }
 
 /// Full-window QR login screen. Shows a spinner, the QR code with its hint and
 /// countdown, or the current error, depending on the stage.
 fn paint_qr(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     rect: Rect,
-    qr: Option<&QrUi>,
+    qr: Option<&mut QrUi>,
     texture: Option<&(egui::TextureHandle, [usize; 2])>,
 ) -> QrAction {
-    let painter = ui.painter();
+    let painter = ui.painter().clone();
     painter.rect_filled(rect, 0.0, Color32::BLACK);
     let Some(qr) = qr else {
         return QrAction::None;
     };
+    let stage = qr.stage.clone();
     let cx = rect.center().x;
     let wrap = (rect.width() - 64.0).max(200.0);
 
     let title_color = Color32::from_gray(240);
+    let title_text = if stage == QrStage::TwoFactor {
+        "Verify your login"
+    } else {
+        "Log in with QR"
+    };
     let title = layout_capped(
-        painter,
-        "Log in with QR",
+        &painter,
+        title_text,
         &FontId::proportional(22.0),
         title_color,
         wrap,
@@ -3330,9 +3416,9 @@ fn paint_qr(
 
     let mut action = QrAction::None;
 
-    match &qr.stage {
+    match &stage {
         QrStage::Starting | QrStage::Finishing => {
-            let message = if qr.stage == QrStage::Starting {
+            let message = if stage == QrStage::Starting {
                 "Requesting a QR code..."
             } else {
                 "Signing you in..."
@@ -3347,7 +3433,7 @@ fn paint_qr(
             );
         }
         QrStage::Waiting | QrStage::Scanned => {
-            let scanned = qr.stage == QrStage::Scanned;
+            let scanned = stage == QrStage::Scanned;
             let plate_center = pos2(cx, content_top + QR_PLATE_SIDE * 0.5);
             let plate = Rect::from_center_size(plate_center, Vec2::splat(QR_PLATE_SIDE));
             painter.rect_filled(plate, CornerRadius::same(16), Color32::from_rgb(250, 250, 250));
@@ -3359,7 +3445,7 @@ fn paint_qr(
                     } else {
                         Color32::WHITE
                     };
-                    paint_qr_image(painter, handle, plate_center, QR_IMAGE_SIDE, tint);
+                    paint_qr_image(&painter, handle, plate_center, QR_IMAGE_SIDE, tint);
                 }
                 None => {
                     painter.text(
@@ -3375,7 +3461,7 @@ fn paint_qr(
             if scanned {
                 let text = "Scanned. Confirm the sign-in on your phone.";
                 let galley = layout_capped(
-                    painter,
+                    &painter,
                     text,
                     &FontId::proportional(15.5),
                     Color32::from_gray(242),
@@ -3386,7 +3472,7 @@ fn paint_qr(
             } else {
                 let text = "Open TikTok on your phone, go to Settings > QR code, or tap the scan icon, then scan this code.";
                 let color = Color32::from_gray(220);
-                let galley = layout_capped(painter, text, &FontId::proportional(14.5), color, wrap, 4);
+                let galley = layout_capped(&painter, text, &FontId::proportional(14.5), color, wrap, 4);
                 painter.galley(pos2(cx - galley.size().x * 0.5, y), galley.clone(), color);
                 y += galley.size().y + 14.0;
                 let remaining = qr.remaining_secs();
@@ -3402,6 +3488,74 @@ fn paint_qr(
                     FontId::proportional(12.5),
                     Color32::from_gray(156),
                 );
+            }
+        }
+        QrStage::TwoFactor => {
+            let heading_color = Color32::from_gray(242);
+            painter.text(
+                pos2(cx, content_top + 22.0),
+                Align2::CENTER_CENTER,
+                "Enter the verification code",
+                FontId::proportional(17.5),
+                heading_color,
+            );
+            let hint = if qr.verifying_code {
+                "Checking the code..."
+            } else {
+                "TikTok sent a verification code to your email or phone. Enter it here to finish signing in."
+            };
+            let hint_color = Color32::from_gray(212);
+            let hint_galley = layout_capped(&painter, hint, &FontId::proportional(13.5), hint_color, wrap, 4);
+            let hint_y = content_top + 44.0;
+            painter.galley(pos2(cx - hint_galley.size().x * 0.5, hint_y), hint_galley.clone(), hint_color);
+
+            let input_w = (rect.width() - 128.0).clamp(180.0, 240.0);
+            let input_top = hint_y + hint_galley.size().y + 18.0;
+            let input_rect = Rect::from_min_size(pos2(cx - input_w * 0.5, input_top), vec2(input_w, 42.0));
+            let input_id = egui::Id::unique("qr-2fa-code");
+            let response = ui.put(
+                input_rect,
+                egui::TextEdit::singleline(&mut qr.code)
+                    .id(input_id)
+                    .hint_text("Verification code")
+                    .font(FontId::proportional(17.0))
+                    .align(Align2::CENTER_CENTER)
+                    .char_limit(16)
+                    .desired_width(input_w)
+                    .interactive(!qr.verifying_code),
+            );
+            if !qr.verifying_code
+                && response.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !qr.code.trim().is_empty()
+            {
+                action = QrAction::SubmitCode;
+            }
+
+            let mut y = input_rect.bottom() + 12.0;
+            if let Some(err) = qr.code_error.clone() {
+                let error_color = Color32::from_rgb(232, 150, 150);
+                let galley = layout_capped(&painter, &err, &FontId::proportional(12.5), error_color, wrap, 4);
+                painter.galley(pos2(cx - galley.size().x * 0.5, y), galley.clone(), error_color);
+                y += galley.size().y + 12.0;
+            }
+            let can_submit = !qr.verifying_code && !qr.code.trim().is_empty();
+            let (_, clicked) = paint_button(
+                ui,
+                egui::Id::unique("qr-2fa-verify"),
+                pos2(cx, y + 21.0),
+                Align2::CENTER_CENTER,
+                168.0,
+                42.0,
+                vec2(20.0, 8.0),
+                if qr.verifying_code { "Verifying..." } else { "Verify" },
+                FontId::proportional(14.5),
+                if can_submit { Color32::WHITE } else { Color32::from_gray(180) },
+                if can_submit { ACCENT } else { SECONDARY_BG },
+                if can_submit { ACCENT_HOVER } else { SECONDARY_BG },
+            );
+            if clicked && can_submit {
+                action = QrAction::SubmitCode;
             }
         }
         QrStage::Expired => {
@@ -3450,7 +3604,7 @@ fn paint_qr(
                 heading_color,
             );
             let msg = layout_capped(
-                painter,
+                &painter,
                 message,
                 &FontId::proportional(13.5),
                 error_color,
@@ -3479,7 +3633,7 @@ fn paint_qr(
         }
     }
 
-    if qr.stage != QrStage::Finishing {
+    if stage != QrStage::Finishing {
         let cancel_top = cancel_top.max(content_top);
         let (_, clicked) = paint_button(
             ui,
@@ -4241,6 +4395,7 @@ fn build_qr_texture(
 /// carries `generation` so the UI can drop output from a replaced worker.
 fn qr_worker(
     tx: mpsc::Sender<QrMsg>,
+    code_rx: Receiver<String>,
     cancel: Arc<AtomicBool>,
     generation: u64,
     ctx: egui::Context,
@@ -4284,6 +4439,51 @@ fn qr_worker(
         }
         if matches!(status, QrStatus::Error(ref message) if message == "login cancelled") {
             break;
+        }
+        if matches!(status, QrStatus::TwoFactorRequired) {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(err) = login.send_two_factor_code() {
+                send(QrEvent::Status(QrStatus::Error(format!(
+                    "two-factor authentication is required, but the verification code could not be sent: {err:#}"
+                ))));
+                break;
+            }
+            send(QrEvent::TwoFactorPrompt);
+            let mut verified = false;
+            let mut stopped = false;
+            while !verified && !stopped {
+                if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    stopped = true;
+                    break;
+                }
+                let code = match code_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(code) => code,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        stopped = true;
+                        break;
+                    }
+                };
+                if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    stopped = true;
+                    break;
+                }
+                match login.verify_two_factor_code(&code) {
+                    Ok(()) => {
+                        send(QrEvent::TwoFactorVerifying);
+                        verified = true;
+                    }
+                    Err(err) => send(QrEvent::TwoFactorError(format!("{err:#}"))),
+                }
+            }
+            if stopped {
+                break;
+            }
+            // Poll again; the next confirmed response carries the session.
+            last = None;
+            continue;
         }
         let terminal = matches!(
             status,

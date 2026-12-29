@@ -224,13 +224,16 @@ fn print_qr(png: &[u8]) -> Result<()> {
 
 fn cmd_login() -> Result<()> {
     let mut login = QrLogin::start()?;
-    let qr = login.qr();
-    println!("Scan this QR code with the TikTok app. It expires in {} seconds.", qr.expires_in_secs);
-    if let Err(e) = print_qr(&qr.png) {
+    let (qr_png, expires_in_secs) = {
+        let qr = login.qr();
+        (qr.png.clone(), qr.expires_in_secs)
+    };
+    println!("Scan this QR code with the TikTok app. It expires in {} seconds.", expires_in_secs);
+    if let Err(e) = print_qr(&qr_png) {
         eprintln!("could not render the QR in this terminal ({e:#}); use the PNG file instead");
     }
     let png_path = std::env::temp_dir().join("doomscroll-qr.png");
-    std::fs::write(&png_path, &qr.png).with_context(|| format!("writing {}", png_path.display()))?;
+    std::fs::write(&png_path, &qr_png).with_context(|| format!("writing {}", png_path.display()))?;
     println!("QR image: {}", png_path.display());
 
     const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -255,6 +258,21 @@ fn cmd_login() -> Result<()> {
                 if last_status != Some("scanned") {
                     println!("Scanned. Confirm the login in the TikTok app...");
                     last_status = Some("scanned");
+                }
+            }
+            QrStatus::TwoFactorRequired => {
+                if let Err(e) = login.send_two_factor_code() {
+                    eprintln!("could not send the 2FA code: {e:#}");
+                    break;
+                }
+                print!("Verification code sent. Enter the code: ");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let mut code = String::new();
+                std::io::stdin().read_line(&mut code).ok();
+                if let Err(e) = login.verify_two_factor_code(&code) {
+                    eprintln!("2FA verification failed: {e:#}");
+                    break;
                 }
             }
             QrStatus::Confirmed(info) => {
