@@ -46,11 +46,9 @@ pub(crate) fn logout_epoch() -> u64 {
 const LOGIN_PAGE_URL: &str = "https://www.tiktok.com/login/qrcode";
 const GET_QRCODE_URL: &str = "https://www.tiktok.com/passport/web/get_qrcode/?next=https%3A%2F%2Fwww.tiktok.com&aid=1459";
 const ACCOUNT_INFO_URL: &str = "https://www.tiktok.com/passport/web/account/info/?aid=1988&app_language=en&app_name=tiktok_web";
-/// Poll hosts in order of preference. The first one that answers is kept for later polls.
-const POLL_HOSTS: [&str; 3] = ["www.tiktok.com", "web-va.tiktok.com", "web-sg.tiktok.com"];
-/// Regional login hosts tried after 2FA.
-const REPLAY_HOSTS: [&str; 4] =
-    ["web-sg.tiktok.com", "login-us.www.tiktok.com", "login-eu.www.tiktok.com", "www.tiktok.com"];
+/// Regional login hosts, as listed in the login page's `ttpConfig.syncSeverList`. Only the region
+/// holding the account learns about the scan, so all are asked until one reports it.
+const POLL_HOSTS: [&str; 3] = ["web-sg.tiktok.com", "login-us.www.tiktok.com", "login-eu.www.tiktok.com"];
 const LOGIN_AID: &str = "1459";
 
 // ---- session persistence ----
@@ -486,23 +484,19 @@ fn poll_query(token: &str, passport_ticket: Option<&str>) -> String {
     query
 }
 
-/// Origins to poll once the 2FA code was accepted: the one that ran the verification, then the
-/// regional login hosts. Only the region holding the account can finish the login.
-fn replay_origins(conf: &TwoFactorConf) -> Vec<String> {
-    let mut origins = vec![conf.api_origin.clone()];
-    for host in REPLAY_HOSTS {
-        let origin = format!("https://{host}");
-        if !origins.contains(&origin) {
-            origins.push(origin);
-        }
+/// How much a region's answer says about this login; lower wins. A region without the account
+/// may report `expired` or an error while another one is still waiting for the scan.
+fn poll_rank(json: &Value) -> u8 {
+    let data = &json["data"];
+    if json.get("message").and_then(Value::as_str) != Some("success") {
+        return if data.get("error_code").and_then(Value::as_i64) == Some(2135) { 1 } else { 4 };
     }
-    origins
-}
-
-/// After an accepted code, `expired` and errors from one region do not rule out the others.
-fn replay_settled(json: &Value) -> bool {
-    json.get("message").and_then(Value::as_str) == Some("success")
-        && json["data"].get("status").and_then(Value::as_str) != Some("expired")
+    match data.get("status").and_then(Value::as_str) {
+        Some("confirmed") => 0,
+        Some("scanned") => 2,
+        Some("new") => 3,
+        _ => 5,
+    }
 }
 
 /// `redirect_url` of a confirmed poll, limited to HTTPS TikTok hosts since cookies are sent there.
@@ -765,6 +759,36 @@ fn classify_authenticate_json(json: &Value) -> std::result::Result<(), String> {
     Err(format!("{description} (error_code {code})"))
 }
 
+struct PollReply {
+    host: &'static str,
+    status: u16,
+    headers: wreq::header::HeaderMap,
+    json: Value,
+}
+
+/// One `check_qrconnect` call. A failed connection is tried once more, since the region holding
+/// the login has no substitute.
+async fn poll_host(
+    client: &Client,
+    host: &'static str,
+    query: &str,
+    headers: &[(String, String)],
+) -> std::result::Result<PollReply, String> {
+    let url = format!("https://{host}/passport/web/check_qrconnect/?{query}");
+    let mut sent = crate::apply_headers(client.get(url.as_str()), headers).send().await;
+    if sent.is_err() {
+        sent = crate::apply_headers(client.get(url.as_str()), headers).send().await;
+    }
+    let resp = sent.map_err(|e| format!("{host}: {}", e.without_url()))?;
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = resp.text().await.unwrap_or_default();
+    let json = serde_json::from_str(&body).map_err(|_| {
+        format!("{host}: non-JSON poll response (HTTP {status}): {}", body.chars().take(120).collect::<String>())
+    })?;
+    Ok(PollReply { host, status, headers, json })
+}
+
 pub struct QrLogin {
     qr: QrCode,
     token: String,
@@ -773,11 +797,11 @@ pub struct QrLogin {
     /// Cookies collected during the login flow (ttwid, tt_csrf_token, msToken, ...).
     cookies: HashMap<String, String>,
     expires_at: u64,
-    /// Index into POLL_HOSTS of the host that answered last.
-    host_idx: usize,
+    /// The region that reported the scan. Later polls, and the one after 2FA, go only there.
+    host: Option<&'static str>,
     /// Verification ticket and factor details from error_code 2135, needed by the 2FA calls.
     two_factor: Option<TwoFactorConf>,
-    /// TikTok accepted the 2FA code; polls now carry the ticket and go to the regional hosts.
+    /// TikTok accepted the 2FA code; polls now carry the ticket.
     two_factor_verified: bool,
 }
 
@@ -866,7 +890,7 @@ impl QrLogin {
             ttwid_ticket,
             cookies,
             expires_at: now + expires_in_secs,
-            host_idx: 0,
+            host: None,
             two_factor: None,
             two_factor_verified: false,
         })
@@ -911,65 +935,46 @@ impl QrLogin {
             Ok(client) => client,
             Err(e) => return QrStatus::Error(format!("{e:#}")),
         };
-        let verified = self.two_factor.as_ref().filter(|_| self.two_factor_verified);
-        let query = poll_query(&self.token, verified.map(|conf| conf.ticket.as_str()));
-        let replaying = verified.is_some();
-        let origins = match verified {
-            Some(conf) => replay_origins(conf),
-            None => POLL_HOSTS[self.host_idx..].iter().map(|host| format!("https://{host}")).collect(),
-        };
-        let cookie = cookie_header(&self.cookies);
-        let csrf = self.cookies.get("tt_csrf_token").cloned().unwrap_or_default();
+        let ticket = self.two_factor.as_ref().filter(|_| self.two_factor_verified).map(|conf| conf.ticket.clone());
+        let query = poll_query(&self.token, ticket.as_deref());
+        let mut headers = vec![
+            ("User-Agent".to_string(), UA.to_string()),
+            ("Accept".to_string(), "application/json, text/javascript".to_string()),
+            ("Referer".to_string(), LOGIN_PAGE_URL.to_string()),
+            ("Cookie".to_string(), cookie_header(&self.cookies)),
+            ("x-tt-passport-ttwid-ticket".to_string(), self.ttwid_ticket.clone()),
+            ("x-tt-passport-csrf-token".to_string(), self.cookies.get("tt_csrf_token").cloned().unwrap_or_default()),
+        ];
+        // The web SDK repeats the poll with the ticket in this header as well as in the query.
+        if let Some(ticket) = &ticket {
+            headers.push(("x-tt-passport-ticket".to_string(), ticket.clone()));
+        }
 
-        let mut last_error = String::from("no poll host tried");
-        let mut answered: Option<(u16, Value, Option<String>)> = None;
-        for (idx, origin) in origins.iter().enumerate() {
-            let url = format!("{origin}/passport/web/check_qrconnect/?{query}");
-            let headers = vec![
-                ("User-Agent".to_string(), UA.to_string()),
-                ("Accept".to_string(), "application/json, text/javascript".to_string()),
-                ("Referer".to_string(), LOGIN_PAGE_URL.to_string()),
-                ("Cookie".to_string(), cookie.clone()),
-                ("x-tt-passport-ttwid-ticket".to_string(), self.ttwid_ticket.clone()),
-                ("x-tt-passport-csrf-token".to_string(), csrf.clone()),
-            ];
-            let resp = match crate::apply_headers(client.get(url), &headers).send().await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    last_error = format!("{origin}: {e}");
-                    continue;
-                }
-            };
-            let status = resp.status().as_u16();
-            let verify_header = resp
-                .headers()
-                .get("x-tt-verify-idv-decision-conf")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            absorb_set_cookies(resp.headers(), &mut self.cookies);
-            let body = resp.text().await.unwrap_or_default();
-            match serde_json::from_str::<Value>(&body) {
-                Ok(json) => {
-                    if !replaying {
-                        self.host_idx += idx;
-                    }
-                    let settled = !replaying || replay_settled(&json);
-                    answered = Some((status, json, verify_header));
-                    if settled {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    last_error = format!(
-                        "{origin}: non-JSON poll response (HTTP {status}): {}",
-                        body.chars().take(120).collect::<String>()
-                    );
-                }
+        let replies = match self.host {
+            Some(host) => vec![poll_host(&client, host, &query, &headers).await],
+            None => {
+                let [a, b, c] = POLL_HOSTS.map(|host| poll_host(&client, host, &query, &headers));
+                let (a, b, c) = tokio::join!(a, b, c);
+                vec![a, b, c]
+            }
+        };
+        let mut last_error = String::new();
+        let mut best: Option<PollReply> = None;
+        for reply in replies {
+            match reply {
+                Ok(reply) if best.as_ref().is_none_or(|b| poll_rank(&reply.json) < poll_rank(&b.json)) => best = Some(reply),
+                Ok(_) => {}
+                Err(e) => last_error = e,
             }
         }
-        let Some((status, json, verify_header)) = answered else {
+        let Some(PollReply { host, status, headers, json }) = best else {
             return QrStatus::Error(format!("QR poll failed: {last_error}"));
         };
+        if poll_rank(&json) <= 2 {
+            self.host = Some(host);
+        }
+        absorb_set_cookies(&headers, &mut self.cookies);
+        let verify_header = headers.get("x-tt-verify-idv-decision-conf").and_then(|v| v.to_str().ok());
 
         if let Some(ticket) = json["data"].get("ttwid_migration_ticket").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             self.ttwid_ticket = ticket.to_string();
@@ -977,16 +982,19 @@ impl QrLogin {
         match classify_poll_json(&json, status) {
             // Not `Expired` or another prompt: either would start over and spend one more of the
             // few codes TikTok sends before it locks the account out for a while.
-            PollOutcome::Status(QrStatus::Expired) | PollOutcome::TwoFactor if replaying => QrStatus::Error(
-                "TikTok accepted the code but did not finish the login. Wait a while before trying again; TikTok limits how many codes it sends".into(),
-            ),
+            outcome @ (PollOutcome::Status(QrStatus::Expired) | PollOutcome::TwoFactor) if ticket.is_some() => {
+                let answer = if matches!(outcome, PollOutcome::TwoFactor) { "error_code 2135" } else { "expired" };
+                QrStatus::Error(format!(
+                    "TikTok accepted the code but did not finish the login ({host}: {answer}). Wait a while before trying again; TikTok limits how many codes it sends"
+                ))
+            }
             PollOutcome::Status(status) => status,
             PollOutcome::Error(msg) => QrStatus::Error(msg),
             PollOutcome::TwoFactor => {
-                if let Some(header) = verify_header.as_deref() {
+                if let Some(header) = verify_header {
                     dump_two_factor_conf_debug(header);
                 }
-                match verify_header.as_deref().and_then(parse_two_factor_conf) {
+                match verify_header.and_then(parse_two_factor_conf) {
                     Some(conf) => {
                         self.two_factor = Some(conf);
                         QrStatus::TwoFactorRequired
@@ -1419,21 +1427,11 @@ mod tests {
         assert!(!poll_query("tok", None).contains("passport_ticket"));
         assert!(poll_query("tok", Some("ticket/1")).contains("&passport_ticket=ticket%2F1"));
 
-        let conf = parse_two_factor_conf(r#"{"passport_ticket":"t","api_domain":"login-eu.www.tiktok.com"}"#).expect("conf");
-        assert_eq!(
-            replay_origins(&conf),
-            [
-                "https://login-eu.www.tiktok.com",
-                "https://web-sg.tiktok.com",
-                "https://login-us.www.tiktok.com",
-                "https://www.tiktok.com",
-            ]
-        );
-
-        // One region saying expired must not hide a confirmation held by another.
-        assert!(!replay_settled(&json!({"data": {"status": "expired"}, "message": "success"})));
-        assert!(!replay_settled(&json!({"data": {"error_code": 7}, "message": "error"})));
-        assert!(replay_settled(&json!({"data": {"status": "confirmed"}, "message": "success"})));
+        // The region that knows about the login wins over regions reporting expired or errors.
+        let ok = |status: &str| json!({"data": {"status": status}, "message": "success"});
+        let err = |code: i64| json!({"data": {"error_code": code}, "message": "error"});
+        let ranked = [ok("confirmed"), err(2135), ok("scanned"), ok("new"), err(7), ok("expired")];
+        assert!(ranked.iter().map(poll_rank).is_sorted_by(|a, b| a < b));
 
         assert!(tiktok_redirect("https://www.tiktok.com/login").is_some());
         assert!(tiktok_redirect("http://www.tiktok.com/login").is_none());
@@ -1525,5 +1523,24 @@ mod tests {
         assert!(qr.png.starts_with(b"\x89PNG\r\n\x1a\n"), "png magic bytes");
         assert!(qr.expires_in_secs > 0, "expires_in_secs");
         assert!(login.cookies.contains_key("ttwid"), "ttwid collected");
+    }
+
+    #[test]
+    #[ignore = "network: polls every regional login host once"]
+    fn live_poll_hosts_know_a_fresh_qr() {
+        let login = QrLogin::start().expect("QR login start");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let client = make_client().expect("client");
+        let query = poll_query(&login.token, None);
+        let headers = vec![
+            ("User-Agent".to_string(), UA.to_string()),
+            ("Referer".to_string(), LOGIN_PAGE_URL.to_string()),
+            ("Cookie".to_string(), cookie_header(&login.cookies)),
+            ("x-tt-passport-ttwid-ticket".to_string(), login.ttwid_ticket.clone()),
+        ];
+        for host in POLL_HOSTS {
+            let reply = rt.block_on(poll_host(&client, host, &query, &headers)).expect("poll");
+            println!("{host}: HTTP {} status={} error_code={}", reply.status, reply.json["data"]["status"], reply.json["data"]["error_code"]);
+        }
     }
 }
