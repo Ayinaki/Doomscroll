@@ -1,6 +1,6 @@
 #define MyAppName "Doomscroll"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.5"
+  #define MyAppVersion "0.1.6"
 #endif
 #define MyAppExeName "doomscroll.exe"
 #define MyAppURL "https://github.com/Ayinaki/Doomscroll"
