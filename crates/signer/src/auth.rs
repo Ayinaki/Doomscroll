@@ -48,6 +48,9 @@ const GET_QRCODE_URL: &str = "https://www.tiktok.com/passport/web/get_qrcode/?ne
 const ACCOUNT_INFO_URL: &str = "https://www.tiktok.com/passport/web/account/info/?aid=1988&app_language=en&app_name=tiktok_web";
 /// Poll hosts in order of preference. The first one that answers is kept for later polls.
 const POLL_HOSTS: [&str; 3] = ["www.tiktok.com", "web-va.tiktok.com", "web-sg.tiktok.com"];
+/// Regional login hosts tried after 2FA.
+const REPLAY_HOSTS: [&str; 4] =
+    ["web-sg.tiktok.com", "login-us.www.tiktok.com", "login-eu.www.tiktok.com", "www.tiktok.com"];
 const LOGIN_AID: &str = "1459";
 
 // ---- session persistence ----
@@ -465,9 +468,10 @@ fn decode_qr_image(text: &str) -> Result<Vec<u8>> {
 }
 
 /// Poll query: `next`, `token`, `aid=1459`, signed with the same signer the feed uses.
-/// msToken stays empty; the signature tail still covers it.
-fn poll_query(token: &str) -> String {
-    let pairs: Vec<(String, String)> = [
+/// msToken stays empty; the signature tail still covers it. After 2FA the verified
+/// `passport_ticket` goes along: without it TikTok answers `expired`.
+fn poll_query(token: &str, passport_ticket: Option<&str>) -> String {
+    let mut pairs: Vec<(String, String)> = [
         ("next", "https://www.tiktok.com".to_string()),
         ("token", token.to_string()),
         ("aid", LOGIN_AID.to_string()),
@@ -475,8 +479,37 @@ fn poll_query(token: &str) -> String {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
+    if let Some(ticket) = passport_ticket {
+        pairs.push(("passport_ticket".to_string(), ticket.to_string()));
+    }
     let (query, _params) = crate::signer::sign_request(&pairs, &crate::signer::SignOptions::new("", UA));
     query
+}
+
+/// Origins to poll once the 2FA code was accepted: the one that ran the verification, then the
+/// regional login hosts. Only the region holding the account can finish the login.
+fn replay_origins(conf: &TwoFactorConf) -> Vec<String> {
+    let mut origins = vec![conf.api_origin.clone()];
+    for host in REPLAY_HOSTS {
+        let origin = format!("https://{host}");
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    origins
+}
+
+/// After an accepted code, `expired` and errors from one region do not rule out the others.
+fn replay_settled(json: &Value) -> bool {
+    json.get("message").and_then(Value::as_str) == Some("success")
+        && json["data"].get("status").and_then(Value::as_str) != Some("expired")
+}
+
+/// `redirect_url` of a confirmed poll, limited to HTTPS TikTok hosts since cookies are sent there.
+fn tiktok_redirect(url: &str) -> Option<wreq::Url> {
+    let url = wreq::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https" && (host == "tiktok.com" || host.ends_with(".tiktok.com"))).then_some(url)
 }
 
 /// Interprets a `check_qrconnect` JSON body. Kept separate from the network code so the
@@ -744,6 +777,8 @@ pub struct QrLogin {
     host_idx: usize,
     /// Verification ticket and factor details from error_code 2135, needed by the 2FA calls.
     two_factor: Option<TwoFactorConf>,
+    /// TikTok accepted the 2FA code; polls now carry the ticket and go to the regional hosts.
+    two_factor_verified: bool,
 }
 
 impl fmt::Debug for QrLogin {
@@ -833,6 +868,7 @@ impl QrLogin {
             expires_at: now + expires_in_secs,
             host_idx: 0,
             two_factor: None,
+            two_factor_verified: false,
         })
     }
 
@@ -875,14 +911,20 @@ impl QrLogin {
             Ok(client) => client,
             Err(e) => return QrStatus::Error(format!("{e:#}")),
         };
-        let query = poll_query(&self.token);
+        let verified = self.two_factor.as_ref().filter(|_| self.two_factor_verified);
+        let query = poll_query(&self.token, verified.map(|conf| conf.ticket.as_str()));
+        let replaying = verified.is_some();
+        let origins = match verified {
+            Some(conf) => replay_origins(conf),
+            None => POLL_HOSTS[self.host_idx..].iter().map(|host| format!("https://{host}")).collect(),
+        };
         let cookie = cookie_header(&self.cookies);
         let csrf = self.cookies.get("tt_csrf_token").cloned().unwrap_or_default();
 
         let mut last_error = String::from("no poll host tried");
         let mut answered: Option<(u16, Value, Option<String>)> = None;
-        for idx in self.host_idx..POLL_HOSTS.len() {
-            let url = format!("https://{}/passport/web/check_qrconnect/?{query}", POLL_HOSTS[idx]);
+        for (idx, origin) in origins.iter().enumerate() {
+            let url = format!("{origin}/passport/web/check_qrconnect/?{query}");
             let headers = vec![
                 ("User-Agent".to_string(), UA.to_string()),
                 ("Accept".to_string(), "application/json, text/javascript".to_string()),
@@ -894,7 +936,7 @@ impl QrLogin {
             let resp = match crate::apply_headers(client.get(url), &headers).send().await {
                 Ok(resp) => resp,
                 Err(e) => {
-                    last_error = format!("{}: {e}", POLL_HOSTS[idx]);
+                    last_error = format!("{origin}: {e}");
                     continue;
                 }
             };
@@ -908,14 +950,18 @@ impl QrLogin {
             let body = resp.text().await.unwrap_or_default();
             match serde_json::from_str::<Value>(&body) {
                 Ok(json) => {
-                    self.host_idx = idx;
+                    if !replaying {
+                        self.host_idx += idx;
+                    }
+                    let settled = !replaying || replay_settled(&json);
                     answered = Some((status, json, verify_header));
-                    break;
+                    if settled {
+                        break;
+                    }
                 }
                 Err(_) => {
                     last_error = format!(
-                        "{}: non-JSON poll response (HTTP {status}): {}",
-                        POLL_HOSTS[idx],
+                        "{origin}: non-JSON poll response (HTTP {status}): {}",
                         body.chars().take(120).collect::<String>()
                     );
                 }
@@ -925,7 +971,15 @@ impl QrLogin {
             return QrStatus::Error(format!("QR poll failed: {last_error}"));
         };
 
+        if let Some(ticket) = json["data"].get("ttwid_migration_ticket").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.ttwid_ticket = ticket.to_string();
+        }
         match classify_poll_json(&json, status) {
+            // Not `Expired` or another prompt: either would start over and spend one more of the
+            // few codes TikTok sends before it locks the account out for a while.
+            PollOutcome::Status(QrStatus::Expired) | PollOutcome::TwoFactor if replaying => QrStatus::Error(
+                "TikTok accepted the code but did not finish the login. Wait a while before trying again; TikTok limits how many codes it sends".into(),
+            ),
             PollOutcome::Status(status) => status,
             PollOutcome::Error(msg) => QrStatus::Error(msg),
             PollOutcome::TwoFactor => {
@@ -942,7 +996,36 @@ impl QrLogin {
                     ),
                 }
             }
-            PollOutcome::Confirmed => self.confirm(&client, cancel).await,
+            PollOutcome::Confirmed => {
+                if !has_session_cookie(&self.cookies) {
+                    if let Some(url) = json["data"].get("redirect_url").and_then(Value::as_str).and_then(tiktok_redirect) {
+                        self.follow_confirm_redirect(&client, url).await;
+                    }
+                }
+                self.confirm(&client, cancel).await
+            }
+        }
+    }
+
+    /// Some confirmed polls set the session on `redirect_url` instead of on the poll response.
+    /// Failures surface as the missing `sessionid` error in `confirm`.
+    async fn follow_confirm_redirect(&mut self, client: &Client, mut url: wreq::Url) {
+        for _ in 0..5 {
+            let headers = html_headers(&cookie_header(&self.cookies));
+            let Ok(resp) = crate::apply_headers(client.get(url.as_str()), &headers).send().await else {
+                return;
+            };
+            absorb_set_cookies(resp.headers(), &mut self.cookies);
+            let next = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|location| url.join(location).ok())
+                .and_then(|next| tiktok_redirect(next.as_str()));
+            match next {
+                Some(next) if !has_session_cookie(&self.cookies) => url = next,
+                _ => return,
+            }
         }
     }
 
@@ -959,7 +1042,9 @@ impl QrLogin {
         if code.is_empty() {
             return Err(anyhow!("verification code is empty"));
         }
-        self.authenticate_two_factor(Some(code))
+        self.authenticate_two_factor(Some(code))?;
+        self.two_factor_verified = true;
+        Ok(())
     }
 
     fn authenticate_two_factor(&mut self, code: Option<&str>) -> Result<()> {
@@ -1327,6 +1412,32 @@ mod tests {
         assert_eq!(parse_two_factor_conf(r#"{"passport_ticket":"  "}"#), None);
         assert_eq!(parse_two_factor_conf("not json"), None);
         assert_eq!(parse_two_factor_conf(""), None);
+    }
+
+    #[test]
+    fn replays_the_poll_with_the_verified_ticket() {
+        assert!(!poll_query("tok", None).contains("passport_ticket"));
+        assert!(poll_query("tok", Some("ticket/1")).contains("&passport_ticket=ticket%2F1"));
+
+        let conf = parse_two_factor_conf(r#"{"passport_ticket":"t","api_domain":"login-eu.www.tiktok.com"}"#).expect("conf");
+        assert_eq!(
+            replay_origins(&conf),
+            [
+                "https://login-eu.www.tiktok.com",
+                "https://web-sg.tiktok.com",
+                "https://login-us.www.tiktok.com",
+                "https://www.tiktok.com",
+            ]
+        );
+
+        // One region saying expired must not hide a confirmation held by another.
+        assert!(!replay_settled(&json!({"data": {"status": "expired"}, "message": "success"})));
+        assert!(!replay_settled(&json!({"data": {"error_code": 7}, "message": "error"})));
+        assert!(replay_settled(&json!({"data": {"status": "confirmed"}, "message": "success"})));
+
+        assert!(tiktok_redirect("https://www.tiktok.com/login").is_some());
+        assert!(tiktok_redirect("http://www.tiktok.com/login").is_none());
+        assert!(tiktok_redirect("https://eviltiktok.com/").is_none());
     }
 
     #[test]
